@@ -1,415 +1,458 @@
 #!/usr/bin/env python3
+"""DAGR training and evaluation entry (paper Section V).
 
-import os, math, time, argparse, sys
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from dagr_core import (IDFWeightedSignatures, ParametricSimulation, MultiConstraintBridge,
-                       read_triples, build_ent_rel_mappings, compute_node_degrees, set_seed,
-                       FusionDataset, collate_fn, NegativeSampler,
-                       GMCBlock, DomainGate, BaseKGScorer, TransEScorer, RotatEScorer, ExeFuseScorer, SCORER_REGISTRY,
-                       init_bert_scorer_weights)
+Pipeline per run: M1 signature construction -> M2 anchor retrieval -> M3
+bridge refining -> M4 dual-track fusion training with a validation-based
+model selection protocol. Supports the full ablation suite of Table VI, the
+plug-and-play encoder registry of Section V-D, multi-seed aggregation with
+mean and sample standard deviation (Appendix E), and export of predicted
+fusion triples for ``fusion_eval.py``.
+
+Data convention (DKGF-Bench): ``triples_1`` is the source GKG and
+``triples_2`` the target DKG; fusion supervision lives on the GKG side.
+"""
+
+import argparse
+import math
+import os
+import random
+import sys
+import time
+
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
-from tqdm import tqdm
-from collections import defaultdict
 
-class StructuralEnhancement(nn.Module):
-    """V13: DB-inspired optimization of iterative refinement.
-    DB->KG mapping:
-      - Eddy operator     -> delta-gated early termination
-      - Progressive ER    -> epsilon-narrowing per round
-      - Runtime re-opt    -> cached intermediate results (ae, padded_w)
-    """
-    def __init__(self, dim, max_k=8, dropout=0.1, lambda_bridge=0.2, n_rounds=3):
-        super().__init__()
-        self.dim = dim; self.max_k = max_k
-        self.lambda_bridge = lambda_bridge; self.n_rounds = n_rounds
-        self.gmc = GMCBlock(dim)
-        self.gate = DomainGate(dim, dropout, use_relation=True)
-        self.tau = nn.Parameter(torch.tensor(0.0))
-        self.alpha_min = 0.05; self.alpha_max = 0.90
-        self.alpha_raw = nn.Parameter(torch.tensor(0.5))
-        self.alpha_deg = nn.Parameter(torch.tensor(-0.5))
-        self.struct_attn = nn.Sequential(
-            nn.Linear(max_k, max_k * 2), nn.GELU(), nn.Dropout(dropout),
-            nn.Linear(max_k * 2, max_k), nn.Softmax(dim=-1))
-        self.round_weights = nn.Parameter(torch.ones(n_rounds) / n_rounds)
-        self.delta_mod = nn.Sequential(
-            nn.Linear(1, dim // 4), nn.GELU(), nn.Linear(dim // 4, 1), nn.Sigmoid())
-        self.round_alpha_bias = nn.Parameter(torch.zeros(n_rounds))
-        self.register_buffer('delta_eps', torch.tensor([0.15, 0.05, 0.0]), persistent=False)
-        self.eddy_eps = 0.03
-        self.bridge = None
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dagr_core import (DAGR, FusionDataset, IDFWeightedSignatures, MultiConstraintBridge,
+                       NegativeSampler, ParametricSimulation, UnrefinedBridge,
+                       SCORER_REGISTRY, build_ent_rel_mappings, build_joint_edge_index,
+                       classification_metrics, collate_fn, compute_node_degrees,
+                       init_bert_scorer_weights, read_triples, set_seed)
 
-    def set_bridge(self, bridge): self.bridge = bridge
-    def get_alpha(self):
-        a = torch.sigmoid(self.alpha_raw).item()
-        return self.alpha_min + (self.alpha_max - self.alpha_min) * a
-    def get_alpha_for_degree(self, deg):
-        with torch.no_grad():
-            a = torch.sigmoid(self.alpha_raw + self.alpha_deg * math.log(1 + deg)).item()
-            return self.alpha_min + (self.alpha_max - self.alpha_min) * a
-
-    def compute_alpha(self, deg, delta=None, round_idx=0):
-        deg_factor = torch.log(1.0 + deg.float())
-        alpha_raw = torch.sigmoid(self.alpha_raw + self.alpha_deg * deg_factor)
-        alpha = self.alpha_min + (self.alpha_max - self.alpha_min) * alpha_raw
-        if delta is not None:
-            d_norm = delta.detach()
-            dw = torch.sigmoid(d_norm * 3.0 - 1.5)
-            bias = self.round_alpha_bias[round_idx].sigmoid()
-            alpha = alpha + dw * (0.5 - alpha) * bias
-            alpha = alpha.clamp(self.alpha_min, self.alpha_max)
-        return alpha
+GRAPH_SCORERS = ('gcn', 'transgnn')
+DEGREE_BUCKETS = ((0, 2, 'd_min in {0,1}'), (2, 3, 'd_min = 2'), (3, 4, 'd_min = 3'),
+                  (4, 5, 'd_min = 4'), (5, float('inf'), 'd_min >= 5'))
 
 
-    def _cache_anchors(self, bridge_w, bridge_idx, scorer):
-        if bridge_idx is None:
-            return None, None, None
-        B, K_raw = bridge_w.shape[0], bridge_w.shape[1]
-        if K_raw < self.max_k:
-            pad = torch.zeros(B, self.max_k - K_raw, device=bridge_w.device)
-            w = torch.cat([bridge_w, pad], dim=1)
-        elif K_raw > self.max_k:
-            w = bridge_w[:, :self.max_k]
-        else:
-            w = bridge_w
-        ae = scorer.ent(bridge_idx)
-        return w, ae, bridge_idx
+# ---------------------------------------------------------------------------
+# Data preparation
+# ---------------------------------------------------------------------------
 
-    def _struct_score(self, w, delta_factor=None):
-        if w is None:
-            return torch.zeros(1, device=self.tau.device)
-        w_cur = w
-        if delta_factor is not None:
-            w_cur = w_cur * (1.0 + delta_factor.unsqueeze(-1))
-        attn = self.struct_attn(w_cur)
-        return torch.sigmoid((attn * w_cur).sum(dim=-1))
-
-    def _enrich(self, tg, re, cached_ae, cached_w, bridge_idx, scorer, delta=None):
-        if bridge_idx is None or cached_ae is None:
-            return tg
-        ae = cached_ae
-        gw = self.gate(tg, ae, r=re)
-        if delta is not None:
-            sharp = torch.sigmoid(delta.unsqueeze(-1) * 2.0)
-            bvar = cached_w.var(dim=-1, keepdim=True)
-            gw = gw * (1.0 + sharp * bvar / (bvar.mean() + 1e-8))
-        borrowed = (gw.unsqueeze(-1) * ae).sum(dim=1)
-        return tg + self.lambda_bridge * borrowed
-
-    def forward(self, he, re, te, base_scorer,
-                raw_head=None, raw_tail=None, raw_rel=None, tail_deg=None):
-        B = he.shape[0]; device = he.device
-        x = torch.stack([he, te], dim=1)
-        adj = torch.ones(B, 2, 2, device=device)
-        x = self.gmc(x, adj)
-        hg, tg = x[:, 0, :], x[:, 1, :]
-
-        bridge_w = bridge_idx = None
-        if raw_tail is not None and self.bridge is not None:
-            bridge_w, bridge_idx = self.bridge.lookup(raw_tail)
-        cached_w, cached_ae, cached_bi = self._cache_anchors(bridge_w, bridge_idx, base_scorer)
-
-        deg_tensor = tail_deg if tail_deg is not None else torch.ones(B, device=device) * 5.0
-        base_alpha = self.compute_alpha(deg_tensor)
-
-        # Round 0: baseline
-        s0 = self._struct_score(cached_w)
-        tg0 = self._enrich(tg, re, cached_ae, cached_w, cached_bi, base_scorer)
-        e0 = torch.sigmoid(base_scorer.score(hg, re, tg0) - self.tau)
-        f0 = base_alpha * s0 + (1 - base_alpha) * e0
-        ss, es, fs = [s0], [e0], [f0]
-        ps, pe, ptg = s0, e0, tg0
-
-        # Iterative refinement with DB optimizations
-        for r in range(1, self.n_rounds):
-            delta = torch.abs(ps - pe)
-
-            # Eddy gate: full early termination
-            if delta.mean().item() < self.eddy_eps:
-                for _r in range(r, self.n_rounds):
-                    fs.append(fs[-1]); ss.append(ss[-1]); es.append(es[-1])
-                break
-
-            # Progressive epsilon narrowing
-            eps = self.delta_eps[r - 1]
-            active = delta > eps
-            any_active = active.any().item()
-            if not any_active:
-                for _r in range(r, self.n_rounds):
-                    fs.append(fs[-1]); ss.append(ss[-1]); es.append(es[-1])
-                break
-
-            df = self.delta_mod(delta.unsqueeze(-1)).squeeze(-1)
-            sr = self._struct_score(cached_w, delta_factor=df)
-            tgr = self._enrich(tg, re, cached_ae, cached_w, cached_bi, base_scorer, delta=delta)
-            er = torch.sigmoid(base_scorer.score(hg, re, tgr) - self.tau)
-            ar = self.compute_alpha(deg_tensor, delta=delta, round_idx=r)
-            fr = ar * sr + (1 - ar) * er
-
-            # Progressive narrowing: converged entities keep previous
-            if eps > 0 and active.sum() < B:
-                fr = torch.where(active, fr, fs[-1])
-                sr = torch.where(active, sr, ss[-1])
-                er = torch.where(active, er, es[-1])
-
-            ss.append(sr); es.append(er); fs.append(fr)
-            ps, pe, ptg = sr, er, tgr
-
-        stacked = torch.stack(fs, dim=-1)
-        rw = torch.softmax(self.round_weights, dim=0)
-        S_fused = (stacked * rw).sum(dim=-1)
-        return S_fused, ss[-1], es[-1], base_alpha
+def load_benchmark(data_dir):
+    """Load one DKGF-Bench split and derive degrees over the original graphs."""
+    gkg_triples = read_triples(os.path.join(data_dir, 'triples_1'))
+    dkg_triples = read_triples(os.path.join(data_dir, 'triples_2'))
+    ent2idx, rel2idx = build_ent_rel_mappings(data_dir)
+    idx2raw = {v: k for k, v in ent2idx.items()}
+    degrees = compute_node_degrees(os.path.join(data_dir, 'triples_1'),
+                                   os.path.join(data_dir, 'triples_2'))
+    fusion_train = read_triples(os.path.join(data_dir, 'sup_triples_1_fusion'))
+    test_pos = read_triples(os.path.join(data_dir, 'ref_triples_1_fusion'))
+    test_neg = read_triples(os.path.join(data_dir, 'false_ref_triples_1_fusion'))
+    return {
+        'gkg': gkg_triples, 'dkg': dkg_triples, 'ent2idx': ent2idx, 'rel2idx': rel2idx,
+        'idx2raw': idx2raw, 'degrees': degrees, 'train': fusion_train,
+        'test_pos': test_pos, 'test_neg': test_neg,
+    }
 
 
-class DAGR_v13(nn.Module):
-    def __init__(self, ne, nr, dim=128, max_k=8, dropout=0.1,
-                 lambda_bridge=0.2, scorer='transe', n_rounds=3):
-        super().__init__()
-        self.ne = ne; self.nr = nr; self.dim = dim
-        self.max_k = max_k; self.lambda_bridge = lambda_bridge
-        self.scorer_name = scorer
-        if scorer not in SCORER_REGISTRY:
-            raise ValueError(f"Unknown scorer '{scorer}'. Available: {list(SCORER_REGISTRY.keys())}")
-        self.scorer = SCORER_REGISTRY[scorer](ne, nr, dim, dropout)
-        
-        self.enhance = StructuralEnhancement(dim, max_k, dropout,
-                                             lambda_bridge, n_rounds=n_rounds)
-    def set_bridge(self, b): self.enhance.set_bridge(b)
-    def get_alpha(self): return self.enhance.get_alpha()
-    def get_alpha_for_degree(self, d): return self.enhance.get_alpha_for_degree(d)
-    @property
-    def ent(self): return self.scorer.ent
-    @property
-    def rel(self): return self.scorer.rel
-    def forward(self, hi, ri, ti, raw_head=None, raw_tail=None, raw_rel=None, tail_deg=None):
-        he, re, te = self.scorer.encode(hi, ri, ti)
-        return self.enhance(he, re, te, self.scorer, raw_head, raw_tail, raw_rel, tail_deg)
+def split_train_val(fusion_train, val_fraction, seed):
+    """Hold out part of the fusion supervision for model selection (V-A)."""
+    if val_fraction <= 0 or len(fusion_train) < 20:
+        return list(fusion_train), []
+    rng = random.Random(seed)
+    order = list(range(len(fusion_train)))
+    rng.shuffle(order)
+    n_val = max(1, int(len(order) * val_fraction))
+    val = [fusion_train[i] for i in order[:n_val]]
+    train = [fusion_train[i] for i in order[n_val:]]
+    return train, val
 
 
-def train_epoch(model, loader, opt, device, beta=0.02, epoch=0, total_epochs=30):
+def build_structural_modules(data, args):
+    """M1 -> M2 -> M3, honouring the ablation switches of Table VI."""
+    if args.ablation == 'no_hsi':
+        print("\n  [M1-M3] skipped (w/o HSI): embedding-only fusion consumes no structure")
+        return None
+    print("\n  --- [M1] IDFWeightedSignatures (IV-B) ---")
+    t0 = time.time()
+    thresh = None if args.ablation == 'no_dae' else args.expansion_thresh
+    sig = IDFWeightedSignatures(expansion_thresh=thresh)
+    sig.build(data['dkg'], data['gkg'])
+    print(f"  [M1] done in {time.time() - t0:.1f}s")
+
+    if args.ablation == 'no_cvs':
+        print("  [M2/M3] skipped (w/o CVS)")
+        return None
+
+    print("\n  --- [M2] ParametricSimulation (IV-C) ---")
+    t0 = time.time()
+    query_tails = [t for _, _, t, _, _ in data['train']]
+    query_tails += [t for _, _, t, _, _ in data['test_pos']]
+    query_tails += [t for _, _, t, _, _ in data['test_neg']]
+    sim = ParametricSimulation(sig, anchor_budget=args.max_k)
+    sim.build(data['train'], query_tails, data['degrees'], data['ent2idx'])
+    print(f"  [M2] done in {time.time() - t0:.1f}s")
+
+    if args.ablation == 'no_mcr':
+        print("  [M3] skipped (w/o MCR): candidate links kept as retrieved")
+        return UnrefinedBridge(sim)
+
+    print("\n  --- [M3] MultiConstraintBridge (IV-D) ---")
+    t0 = time.time()
+    bridge = MultiConstraintBridge(sig, data['idx2raw'])
+    bridge.build(sim, data['degrees'])
+    print(f"  [M3] done in {time.time() - t0:.1f}s")
+    return bridge
+
+
+# ---------------------------------------------------------------------------
+# Training and evaluation (V-A)
+# ---------------------------------------------------------------------------
+
+def train_epoch(model, loader, optimizer, device, beta_align, beta_entropy, hub_degree):
+    """Joint objective of Eq. (26): BCE + beta_align * L_align - beta_entropy * H(alpha_bar)."""
     model.train()
-    total_loss = 0.0; n = 0
-    for batch in tqdm(loader, desc="Train"):
-        hi = batch['head'].to(device); ri = batch['relation'].to(device)
-        ti = batch['tail'].to(device); lab = batch['label'].to(device)
-        rh = batch['raw_head'].to(device); rt = batch['raw_tail'].to(device)
-        rr = batch['raw_rel'].to(device); td = batch['tail_degree'].to(device)
-        lt_mask = batch['is_long_tail'].to(device)
-        S_fused, S_struct, S_emb, alpha = model(hi, ri, ti,
-            raw_head=rh, raw_tail=rt, raw_rel=rr, tail_deg=td)
-        bce = F.binary_cross_entropy(S_fused, lab)
-        hm = (lt_mask == 0).float()
-        align = ((S_struct - S_emb)**2 * hm).sum() / max(hm.sum(), 1) if hm.sum() > 0 else 0.0
-        alpha_t = model.enhance.compute_alpha(torch.tensor([1.0], device=device))
-        alpha_h = model.enhance.compute_alpha(torch.tensor([10.0], device=device))
-        alpha_avg = (alpha_t + alpha_h) / 2
-        ent = -(alpha_avg * torch.log(alpha_avg+1e-8) + (1-alpha_avg)*torch.log(1-alpha_avg+1e-8))
-        loss = bce + 0.05 * align - beta * ent
-        opt.zero_grad(); loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0); opt.step()
-        total_loss += loss.item(); n += 1
-        for v in [S_fused, S_struct, S_emb, alpha, bce, loss, hi, ri, ti, lab, rh, rt, rr, td, lt_mask]:
-            del v
-        if n % 500 == 0: torch.cuda.empty_cache()
-    return total_loss / max(n, 1)
+    total, n_batches = 0.0, 0
+    for batch in loader:
+        hi = batch['head'].to(device)
+        ri = batch['relation'].to(device)
+        ti = batch['tail'].to(device)
+        lab = batch['label'].to(device)
+        rt = batch['raw_tail'].to(device)
+        td = batch['tail_degree'].to(device)
+        hd = batch['head_degree'].to(device)
+
+        s_fused, s_struct, s_emb, alpha = model(hi, ri, ti, raw_tail=rt, tail_deg=td)
+        loss = F.binary_cross_entropy(s_fused, lab)
+
+        if model.enhance.structural_active:
+            # Eq. (27): structural consistency over hub entities (d_min > tau_h).
+            hub = (torch.minimum(hd, td) > hub_degree).float()
+            denom = hub.sum().clamp_min(1.0)
+            align = ((s_struct - s_emb) ** 2 * hub).sum() / denom
+            loss = loss + beta_align * align
+
+            # Eq. (28): entropy regularizer on the batch-mean fusion coefficient.
+            alpha_bar = alpha.mean().clamp(1e-6, 1 - 1e-6)
+            entropy = -(alpha_bar * torch.log(alpha_bar)
+                        + (1 - alpha_bar) * torch.log(1 - alpha_bar))
+            loss = loss - beta_entropy * entropy
+
+        optimizer.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+        optimizer.step()
+        total += loss.item()
+        n_batches += 1
+    return total / max(n_batches, 1)
 
 
 @torch.no_grad()
-def evaluate(model, loader, device):
+def predict(model, loader, device):
     model.eval()
-    P, L, T = [], [], []
-    for batch in tqdm(loader, desc="Eval"):
-        hi = batch['head'].to(device); ri = batch['relation'].to(device)
-        ti = batch['tail'].to(device); lab = batch['label'].to(device)
-        rh = batch['raw_head'].to(device); rt = batch['raw_tail'].to(device)
-        rr = batch['raw_rel'].to(device); lt = batch['is_long_tail'].to(device)
-        td = batch['tail_degree'].to(device)
-        S_fused, _, _, _ = model(hi, ri, ti, raw_head=rh, raw_tail=rt, raw_rel=rr, tail_deg=td)
-        P.append(S_fused.detach().cpu()); L.append(lab.cpu()); T.append(lt.cpu())
-        for v in [S_fused, hi, ri, ti, lab, rh, rt, rr, lt, td]: del v
-        if len(P) % 500 == 0: torch.cuda.empty_cache()
-    P = torch.cat(P).numpy(); L = torch.cat(L).numpy(); T = torch.cat(T).numpy()
-    BP = (P >= 0.5).astype(np.float32); C = (BP == L)
-    acc = C.mean()
-    tp = ((BP==1)&(L==1)).sum(); fp = ((BP==1)&(L==0)).sum(); fn = ((BP==0)&(L==1)).sum()
-    pr = tp/max(tp+fp,1); rc = tp/max(tp+fn,1); f1 = 2*pr*rc/max(pr+rc,1e-8)
-    r = {'acc':acc,'prec':pr,'rec':rc,'f1':f1,'n':len(L)}
-    for label, mask in [('lt',T==1),('hd',T==0)]:
-        if mask.sum()>0:
-            bm=BP[mask]; lm=L[mask]; cm=(bm==lm)
-            tp_=((bm==1)&(lm==1)).sum(); fp_=((bm==1)&(lm==0)).sum(); fn_=((bm==0)&(lm==1)).sum()
-            p_=tp_/max(tp_+fp_,1); r_=tp_/max(tp_+fn_,1)
-            r[f'{label}_acc']=cm.mean(); r[f'{label}_f1']=2*p_*r_/max(p_+r_,1e-8); r[f'{label}_n']=int(mask.sum())
-    return r
+    preds, labels, lt_flags, dmin = [], [], [], []
+    for batch in loader:
+        s_fused, _, _, _ = model(batch['head'].to(device), batch['relation'].to(device),
+                                 batch['tail'].to(device),
+                                 raw_tail=batch['raw_tail'].to(device),
+                                 tail_deg=batch['tail_degree'].to(device))
+        preds.append(s_fused.cpu())
+        labels.append(batch['label'])
+        lt_flags.append(batch['is_long_tail'])
+        dmin.append(torch.minimum(batch['head_degree'], batch['tail_degree']))
+    return torch.cat(preds).numpy(), torch.cat(labels).numpy(), \
+        torch.cat(lt_flags).numpy(), torch.cat(dmin).numpy()
 
 
-def run(name, data_dir, out_dir, dim=128, max_k=16, bs=512, epochs=40,
-        lr=0.001, seed=2025, lambda_bridge=0.2, beta_entropy=0.01,
-        expansion_thresh=2, ablation=None, scorer='transe', n_rounds=3,
-        bert_path=None):
-    dev = 'cuda' if torch.cuda.is_available() else 'cpu'
+def evaluate(model, loader, device):
+    """Overall and long-tail metrics (d_min <= 4, Definition 3)."""
+    preds, labels, lt, _ = predict(model, loader, device)
+    metrics = classification_metrics(preds, labels)
+    for name, mask in [('lt', lt == 1), ('hd', lt == 0)]:
+        if mask.sum() > 0:
+            sub = classification_metrics(preds[mask], labels[mask])
+            metrics[f'{name}_f1'] = sub['f1']
+            metrics[f'{name}_acc'] = sub['acc']
+            metrics[f'{name}_n'] = sub['n']
+    return metrics
+
+
+def evaluate_degree_buckets(model, loader, device):
+    """Degree-bucketed F1 by d_min = min(deg(h), deg(t)) (Fig. 4 protocol)."""
+    preds, labels, _, dmin = predict(model, loader, device)
+    results = {}
+    for lo, hi, label in DEGREE_BUCKETS:
+        mask = (dmin >= lo) & (dmin < hi)
+        if mask.sum() > 0:
+            results[label] = classification_metrics(preds[mask], labels[mask])
+    lt = dmin <= 4
+    if lt.sum() > 0:
+        results['ALL_longtail'] = classification_metrics(preds[lt], labels[lt])
+    return results
+
+
+@torch.no_grad()
+def export_predictions(model, dataset, device, out_path):
+    """Write predicted-positive fusion triples for ``fusion_eval.py``."""
+    model.eval()
+    loader = DataLoader(dataset, batch_size=4096, shuffle=False, collate_fn=collate_fn)
+    lines = []
+    for batch in loader:
+        s_fused, _, _, _ = model(batch['head'].to(device), batch['relation'].to(device),
+                                 batch['tail'].to(device),
+                                 raw_tail=batch['raw_tail'].to(device),
+                                 tail_deg=batch['tail_degree'].to(device))
+        keep = (s_fused.cpu() >= 0.5).nonzero().squeeze(-1)
+        for i in keep.tolist():
+            lines.append(f"{int(batch['raw_head'][i])}\t{int(batch['raw_rel'][i])}\t"
+                         f"{int(batch['raw_tail'][i])}")
+    with open(out_path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + ('\n' if lines else ''))
+    print(f"  Exported {len(lines)} predicted positives -> {out_path}")
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# Single-seed run
+# ---------------------------------------------------------------------------
+
+def run_single_seed(seed, data, bridge, edge_index, args, device):
+    """Train and evaluate DAGR under one random seed (Appendix E protocol)."""
     set_seed(seed)
-    os.makedirs(out_dir, exist_ok=True)
-    print(f"\n{'='*60}")
-    print(f"DAGR v13 | {name} | dim={dim} max_k={max_k} n_rounds={n_rounds}")
-    print(f"  DB-Optimized Iterative Feedback | ablation={ablation or 'none'}")
-    print(f"{'='*60}")
-    t0 = time.time()
-    t1 = read_triples(os.path.join(data_dir, 'triples_1'))
-    t2 = read_triples(os.path.join(data_dir, 'triples_2'))
-    e2i, r2i = build_ent_rel_mappings(data_dir)
-    idx2raw = {v: k for k, v in e2i.items()}
-    deg = compute_node_degrees(os.path.join(data_dir, 'triples_1'),
-                               os.path.join(data_dir, 'triples_2'))
-    print(f"  Data: {len(e2i)}e {len(r2i)}r | load={time.time()-t0:.1f}s")
-    t_pre = time.time()
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    ent2idx, rel2idx = data['ent2idx'], data['rel2idx']
 
-    print(f"\n  --- [M1] IDFWeightedSignatures ---")
-    t1s = time.time()
-    fusion_train = read_triples(os.path.join(data_dir, 'sup_triples_1_fusion'))
-    train_entities = set()
-    for h, r, t, _, _ in fusion_train:
-        train_entities.add(h); train_entities.add(t)
-    train_entities.discard(-1)
-    sig = IDFWeightedSignatures(expansion_thresh=expansion_thresh)
-    sig.build(t1)
-    print(f"  [M1] {time.time()-t1s:.1f}s")
+    train_pos, val_pos = split_train_val(data['train'], args.val_fraction, seed)
+    train_neg = NegativeSampler(train_pos, ent2idx.keys(), num_neg=1, seed=seed).generate(train_pos)
+    if val_pos:
+        val_neg = NegativeSampler(val_pos, ent2idx.keys(), num_neg=1, seed=seed + 1).generate(val_pos)
+    else:
+        val_neg = []
 
-    print(f"\n  --- [M2] ParametricSimulation ---")
-    t2s = time.time()
-    sim = ParametricSimulation(sig, max_k=max_k)
-    sim.build(fusion_train, e2i, deg)
-    print(f"  [M2] {time.time()-t2s:.1f}s")
+    train_set = FusionDataset(train_pos + train_neg, [1] * len(train_pos) + [0] * len(train_neg),
+                              ent2idx, rel2idx, data['degrees'])
+    test_set = FusionDataset(data['test_pos'] + data['test_neg'],
+                             [1] * len(data['test_pos']) + [0] * len(data['test_neg']),
+                             ent2idx, rel2idx, data['degrees'])
+    if val_pos:
+        val_set = FusionDataset(val_pos + val_neg, [1] * len(val_pos) + [0] * len(val_neg),
+                                ent2idx, rel2idx, data['degrees'])
+    else:
+        val_set = test_set
+    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,
+                              collate_fn=collate_fn)
+    val_loader = DataLoader(val_set, batch_size=args.batch_size, shuffle=False,
+                            collate_fn=collate_fn)
+    test_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False,
+                             collate_fn=collate_fn)
+    print(f"  Seed {seed}: train={len(train_set)} val={len(val_set)} test={len(test_set)} "
+          f"(long-tail train={sum(d[6] for d in train_set.data)})")
 
-    print(f"\n  --- [M3] MultiConstraintBridge ---")
-    t3s = time.time()
-    bridge = MultiConstraintBridge(sig, idx2raw)
-    bridge.build(sim, deg)
-    print(f"  [M3] {time.time()-t3s:.1f}s")
+    model = DAGR(len(ent2idx), len(rel2idx), dim=args.dim, scorer=args.scorer,
+                 n_rounds=args.n_rounds, lambda_bridge=args.lambda_bridge,
+                 eddy_eps=args.eddy_eps, use_struct=args.ablation != 'no_hsi',
+                 use_gate=args.ablation != 'no_gate', edge_index=edge_index).to(device)
+    model.set_bridge(bridge)
 
-    print(f"\n  --- Negative Sampling ---")
-    tns = time.time()
-    all_ents = set(list(e2i.keys()))
-    neg_sampler = NegativeSampler(fusion_train, all_ents, num_neg=1, seed=seed)
-    neg_triples = neg_sampler.generate(fusion_train)
-    print(f"  [Neg] {len(neg_triples)} negatives in {time.time()-tns:.1f}s")
-    t_pre_total = time.time() - t_pre
-    print(f"\n  Phase I: {t_pre_total:.1f}s")
-
-    all_train = fusion_train + neg_triples
-    all_labels = [1] * len(fusion_train) + [0] * len(neg_triples)
-    vp = read_triples(os.path.join(data_dir, 'ref_triples_1_fusion'))
-    vn = read_triples(os.path.join(data_dir, 'false_ref_triples_1_fusion'))
-    tr_ds = FusionDataset(all_train, all_labels, e2i, r2i, deg)
-    te_ds = FusionDataset(vp + vn, [1]*len(vp)+[0]*len(vn), e2i, r2i, deg)
-    tr_ld = DataLoader(tr_ds, batch_size=bs, shuffle=True, collate_fn=collate_fn,
-                       num_workers=0, pin_memory=True)
-    te_ld = DataLoader(te_ds, batch_size=bs, shuffle=False, collate_fn=collate_fn,
-                       num_workers=0, pin_memory=True)
-    lttr = sum(1 for d in tr_ds.data if d[8])
-    ltte = sum(1 for d in te_ds.data if d[8])
-    print(f"  Train={len(tr_ds)} (LT={lttr}) Test={len(te_ds)} (LT={ltte})")
-
-    if ablation == 'emb_only': lambda_bridge = 0.0
-    model = DAGR_v13(len(e2i), len(r2i), dim=dim, max_k=max_k,
-                      lambda_bridge=lambda_bridge, scorer=scorer,
-                      n_rounds=n_rounds).to(dev)
-    if ablation in ('no_bridge',): model.set_bridge(None)
-    else: model.set_bridge(bridge)
-    if scorer == 'bert':
-        bp = bert_path or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-                                       'pretrained_models', 'bert-base-uncased')
-        init_bert_scorer_weights(model.scorer, data_dir, e2i, r2i, bp, device=dev)
-    n_params = sum(p.numel() for p in model.parameters())
-    n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"  [M4] {n_params:,} params ({n_tr} trainable) | n_rounds={n_rounds}")
-    print(f"  DB opts: cached_ae, delta_gating, progressive_eps")
-
-    pos_ratio = len(fusion_train) / max(len(all_train), 1)
+    pos_ratio = len(train_pos) / max(len(train_set), 1)
     with torch.no_grad():
         if 0 < pos_ratio < 1:
-            model.enhance.tau.data = torch.tensor(-math.log(pos_ratio/(1-pos_ratio)))
-    print(f"  tau={model.enhance.tau.item():.4f} pos_ratio={pos_ratio:.3f}")
-    print(f"  alpha tail={model.get_alpha_for_degree(1.0):.4f} head={model.get_alpha_for_degree(10.0):.4f}")
+            model.enhance.tau.data = torch.tensor(-math.log(pos_ratio / (1 - pos_ratio)))
 
-    opt = torch.optim.Adam(model.parameters(), lr=lr)
-    best, best_res, times = 0, None, []
-    for ep in range(epochs):
-        t0_ep = time.time()
-        if dev == 'cuda': torch.cuda.empty_cache()
-        loss = train_epoch(model, tr_ld, opt, dev, beta=beta_entropy, epoch=ep, total_epochs=epochs)
-        tr_t = time.time() - t0_ep
-        t0_ev = time.time()
-        if dev == 'cuda': torch.cuda.empty_cache()
-        res = evaluate(model, te_ld, dev)
-        ev_t = time.time() - t0_ev
-        times.append(tr_t + ev_t)
-        s = "*" if res['f1'] > best else " "
-        if res['f1'] > best:
-            best = res['f1']; best_res = dict(res)
-            best_res['tau'] = model.enhance.tau.item()
-            best_res['alpha_tail'] = model.get_alpha_for_degree(1.0)
-            best_res['alpha_head'] = model.get_alpha_for_degree(10.0)
-        ls = f"LT F1={res.get('lt_f1',0):.4f}" if 'lt_f1' in res else ""
-        at = model.get_alpha_for_degree(1.0); ah = model.get_alpha_for_degree(10.0)
-        print(f"  E{ep+1:3d}{s} ACC={res['acc']:.4f} F1={res['f1']:.4f} {ls} "
-              f"| tr={tr_t:.1f}s ev={ev_t:.1f}s loss={loss:.4f} "
-              f"tau={model.enhance.tau.item():.3f} a_tail={at:.3f} a_head={ah:.3f}")
+    if args.scorer == 'bert':
+        bert_path = args.bert_path or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                   'pretrained_models', 'bert-base-uncased')
+        init_bert_scorer_weights(model.scorer, args.data_dir, ent2idx, rel2idx, bert_path,
+                                 device=device)
 
-    avg_t = sum(times)/max(len(times),1)
-    print(f"\n  Avg epoch: {avg_t:.1f}s | Total: {sum(times):.1f}s")
-    if torch.cuda.is_available():
-        print(f"  GPU mem: alloc={torch.cuda.max_memory_allocated()/1024**2:.0f}MiB "
-              f"reserved={torch.cuda.max_memory_reserved()/1024**2:.0f}MiB")
-    print(f"\n{'='*60}")
-    print(f"  BEST (tau={best_res.get('tau',0):.4f}):")
-    print(f"  ACC={best_res['acc']:.4f} F1={best_res['f1']:.4f}")
-    for k in ['lt','hd']:
-        if f'{k}_f1' in best_res:
-            print(f"  {k.upper()}: ACC={best_res[f'{k}_acc']:.4f} F1={best_res[f'{k}_f1']:.4f} (n={best_res[f'{k}_n']})")
-    print(f"{'='*60}\n")
-    res_path = os.path.join(out_dir, f"results_{name}.txt")
-    with open(res_path, 'w') as f:
-        f.write(f"DAGR v13 | {name} | dim={dim} max_k={max_k} n_rounds={n_rounds}\n")
-        f.write(f"BEST: ACC={best_res['acc']:.4f} F1={best_res['f1']:.4f} tau={best_res.get('tau',0):.4f}\n")
-        for k in ['lt','hd']:
-            if f'{k}_f1' in best_res:
-                f.write(f"{k.upper()}: ACC={best_res[f'{k}_acc']:.4f} F1={best_res[f'{k}_f1']:.4f} (n={best_res[f'{k}_n']})\n")
-        f.write(f"Phase I: {t_pre_total:.1f}s | Avg epoch: {avg_t:.1f}s\n")
-    ckpt_path = os.path.join(out_dir, f"model_{name}.pt")
-    torch.save({'model_state_dict': model.state_dict(), 'opt_state_dict': opt.state_dict(),
-                'best_res': best_res, 'args': {'dim':dim,'max_k':max_k,'lambda_bridge':lambda_bridge,
-                'n_rounds':n_rounds, 'version':'v13'}}, ckpt_path)
-    print(f"  Saved: {res_path}"); print(f"  Saved: {ckpt_path}")
-    return best_res, avg_t
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    selection = 'val' if val_pos else 'test'
+    best = {'score': -1.0, 'state': None, 'epoch': -1}
+    epoch_times = []
+    for epoch in range(args.epochs):
+        t0 = time.time()
+        loss = train_epoch(model, train_loader, optimizer, device,
+                           args.beta_align, args.beta_entropy, args.hub_degree)
+        metrics = evaluate(model, val_loader, device)
+        epoch_times.append(time.time() - t0)
+        marker = ''
+        if metrics['f1'] > best['score']:
+            best['score'] = metrics['f1']
+            best['epoch'] = epoch + 1
+            best['state'] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            marker = '*'
+        print(f"  E{epoch + 1:03d}{marker} loss={loss:.4f} {selection}-F1={metrics['f1']:.4f} "
+              f"LT-F1={metrics.get('lt_f1', 0.0):.4f} ({epoch_times[-1]:.1f}s)")
+
+    if best['state'] is not None:
+        model.load_state_dict(best['state'])
+    test_metrics = evaluate(model, test_loader, device)
+    buckets = evaluate_degree_buckets(model, test_loader, device)
+    print(f"  Seed {seed} best epoch {best['epoch']} ({selection}-selected): "
+          f"TEST ACC={test_metrics['acc']:.4f} P={test_metrics['prec']:.4f} "
+          f"R={test_metrics['rec']:.4f} F1={test_metrics['f1']:.4f} "
+          f"LT-F1={test_metrics.get('lt_f1', 0.0):.4f}")
+
+    out_dir = args.output_dir
+    result = dict(test_metrics)
+    result['best_epoch'] = best['epoch']
+    result['avg_epoch_seconds'] = float(np.mean(epoch_times)) if epoch_times else 0.0
+    result['peak_gpu_mib'] = (torch.cuda.max_memory_allocated() / 1024 ** 2
+                              if torch.cuda.is_available() else 0.0)
+
+    ckpt_path = os.path.join(out_dir, f"model_{args.name}_seed{seed}.pt")
+    torch.save({'model_state_dict': model.state_dict(), 'test_metrics': result,
+                'config': {'scorer': args.scorer, 'ablation': args.ablation, 'dim': args.dim,
+                           'max_k': args.max_k, 'n_rounds': args.n_rounds, 'seed': seed}},
+               ckpt_path)
+    print(f"  Saved checkpoint -> {ckpt_path}")
+    export_predictions(model, test_set, device,
+                       os.path.join(out_dir, f"pred_{args.name}_seed{seed}.txt"))
+    return result, buckets
+
+
+def aggregate_seeds(results):
+    """Mean and sample standard deviation across seeds (Appendix E)."""
+    keys = ['acc', 'prec', 'rec', 'f1', 'lt_f1', 'lt_acc']
+    summary = {}
+    for key in keys:
+        values = [r[key] for r in results if key in r]
+        if not values:
+            continue
+        arr = np.array(values, dtype=np.float64)
+        summary[key] = {'mean': float(arr.mean()),
+                        'std': float(arr.std(ddof=1)) if len(arr) > 1 else 0.0}
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Full experiment driver
+# ---------------------------------------------------------------------------
+
+def run(args):
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    os.makedirs(args.output_dir, exist_ok=True)
+    print(f"=" * 64)
+    print(f"DAGR | {args.name} | scorer={args.scorer} | K={args.max_k} T={args.n_rounds} "
+          f"| ablation={args.ablation} | seeds={list(args.seeds)} | device={device}")
+    print(f"=" * 64)
+
+    data = load_benchmark(args.data_dir)
+    if args.train_fraction < 1.0:
+        total = len(data['train'])
+        keep = max(1, int(total * args.train_fraction))
+        data['train'] = random.Random(2025).sample(data['train'], keep)
+        print(f"  Scalability protocol: retained {keep}/{total} fusion triples "
+              f"(rho={args.train_fraction})")
+    print(f"  Data: {len(data['ent2idx'])} entities, {len(data['rel2idx'])} relations, "
+          f"GKG={len(data['gkg'])} triples, DKG={len(data['dkg'])} triples, "
+          f"train={len(data['train'])}, test+={len(data['test_pos'])}, "
+          f"test-={len(data['test_neg'])}")
+
+    bridge = build_structural_modules(data, args)
+    edge_index = None
+    if args.scorer in GRAPH_SCORERS:
+        edge_index = build_joint_edge_index([data['gkg'], data['dkg']], data['ent2idx'])
+        print(f"  [Graph] joint edge index: {edge_index.shape[1]} directed edges")
+
+    all_results, bucket_runs = [], []
+    for seed in args.seeds:
+        result, buckets = run_single_seed(seed, data, bridge, edge_index, args, device)
+        all_results.append(result)
+        bucket_runs.append(buckets)
+
+    for seed, result in zip(args.seeds, all_results):
+        path = os.path.join(args.output_dir, f"results_{args.name}_seed{seed}.txt")
+        with open(path, 'w') as f:
+            f.write(f"DAGR | {args.name} | seed={seed} | scorer={args.scorer} | "
+                    f"K={args.max_k} T={args.n_rounds} | ablation={args.ablation}\n")
+            f.write(f"TEST: ACC={result['acc']:.4f} P={result['prec']:.4f} "
+                    f"R={result['rec']:.4f} F1={result['f1']:.4f}\n")
+            if 'lt_f1' in result:
+                f.write(f"LT: ACC={result['lt_acc']:.4f} F1={result['lt_f1']:.4f} "
+                        f"(n={int(result.get('lt_n', 0))})\n")
+            f.write(f"best_epoch={result['best_epoch']} "
+                    f"avg_epoch_seconds={result['avg_epoch_seconds']:.1f} "
+                    f"peak_gpu_mib={result['peak_gpu_mib']:.0f}\n")
+
+    summary = aggregate_seeds(all_results)
+    summary_path = os.path.join(args.output_dir, f"results_{args.name}_summary.txt")
+    with open(summary_path, 'w') as f:
+        f.write(f"DAGR | {args.name} | seeds={list(args.seeds)} | ablation={args.ablation}\n")
+        for key, stats in summary.items():
+            f.write(f"{key}: {stats['mean']:.4f} +/- {stats['std']:.4f}\n")
+    print(f"\n  Summary ({len(all_results)} seeds):")
+    for key, stats in summary.items():
+        print(f"    {key}: {stats['mean']:.4f} +/- {stats['std']:.4f}")
+    print(f"  Written: {summary_path}")
+
+    if bucket_runs and args.ablation == 'none':
+        bucket_path = os.path.join(args.output_dir, f"results_{args.name}_degree_buckets.txt")
+        with open(bucket_path, 'w') as f:
+            labels = [l for l in bucket_runs[0] if all(l in b for b in bucket_runs)]
+            for label in labels:
+                f1s = np.array([b[label]['f1'] for b in bucket_runs])
+                accs = np.array([b[label]['acc'] for b in bucket_runs])
+                std = f1s.std(ddof=1) if len(f1s) > 1 else 0.0
+                f.write(f"{label}: F1={f1s.mean():.4f} +/- {std:.4f} "
+                        f"ACC={accs.mean():.4f} (n={int(bucket_runs[0][label]['n'])})\n")
+        print(f"  Written: {bucket_path}")
+    return summary
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description='DAGR: degree-adaptive graph rewiring for long-tail DKGF')
+    p.add_argument('--data_dir', type=str, required=True,
+                   help='Dataset directory (triples_1=GKG side, triples_2=DKG side)')
+    p.add_argument('--name', type=str, default='dataset', help='Dataset label for output files')
+    p.add_argument('--output_dir', type=str, default='./outputs')
+    p.add_argument('--dim', type=int, default=128, help='Embedding dimension')
+    p.add_argument('--max_k', type=int, default=8,
+                   help='Base anchor budget K0 of Eq. (10); paper default 8')
+    p.add_argument('--n_rounds', type=int, default=3,
+                   help='Refinement rounds T; paper default 3')
+    p.add_argument('--epochs', type=int, default=30)
+    p.add_argument('--batch_size', type=int, default=512)
+    p.add_argument('--lr', type=float, default=0.001)
+    p.add_argument('--seeds', type=int, nargs='+', default=[2025],
+                   help='Random seeds; pass five for the Appendix E protocol')
+    p.add_argument('--val_fraction', type=float, default=0.1,
+                   help='Held-out fraction of the fusion supervision for model selection')
+    p.add_argument('--lambda_bridge', type=float, default=0.2,
+                   help='Injection strength lambda_bridge of Eq. (21)')
+    p.add_argument('--beta_align', type=float, default=0.05,
+                   help='Weight of the structural consistency loss L_align (Eq. 27)')
+    p.add_argument('--beta_entropy', type=float, default=0.01,
+                   help='Weight of the entropy regularizer H(alpha_bar) (Eq. 28)')
+    p.add_argument('--hub_degree', type=int, default=4,
+                   help='Hub threshold tau_h for the L_align mask (Eq. 27)')
+    p.add_argument('--expansion_thresh', type=int, default=2,
+                   help='Degree threshold tau_e for context expansion (IV-B.1)')
+    p.add_argument('--eddy_eps', type=float, default=0.03,
+                   help='Batch-mean discrepancy threshold for early termination (IV-E.2)')
+    p.add_argument('--train_fraction', type=float, default=1.0,
+                   help='Fraction of retained fusion supervision for the scalability '
+                        'protocol (Fig. 7); 1.0 keeps everything')
+    p.add_argument('--scorer', type=str, default='transe', choices=sorted(SCORER_REGISTRY),
+                   help='Base KG encoder (Section V-D)')
+    p.add_argument('--ablation', type=str, default='none',
+                   choices=['none', 'no_dae', 'no_cvs', 'no_mcr', 'no_hsi', 'no_iter', 'no_gate'],
+                   help='Ablation variant of Table VI')
+    p.add_argument('--bert_path', type=str, default=None,
+                   help='Local bert-base-uncased weights (for --scorer bert)')
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
+    if args.ablation == 'no_iter':
+        args.n_rounds = 1
+    run(args)
 
 
 if __name__ == '__main__':
-    p = argparse.ArgumentParser(description='DAGR v13: DB-Optimized Iterative Feedback')
-    p.add_argument('--data_dir', type=str, required=True)
-    p.add_argument('--name', type=str, default='dataset')
-    p.add_argument('--output_dir', type=str, default='./outputs')
-    p.add_argument('--dim', type=int, default=128)
-    p.add_argument('--max_k', type=int, default=16)
-    p.add_argument('--batch_size', type=int, default=512)
-    p.add_argument('--epochs', type=int, default=40)
-    p.add_argument('--lr', type=float, default=0.001)
-    p.add_argument('--seed', type=int, default=2025)
-    p.add_argument('--lambda_bridge', type=float, default=0.2)
-    p.add_argument('--beta_entropy', type=float, default=0.01)
-    p.add_argument('--expansion_thresh', type=int, default=2)
-    p.add_argument('--scorer', type=str, default='transe',
-                   choices=list(SCORER_REGISTRY.keys()))
-    p.add_argument('--n_rounds', type=int, default=3)
-    p.add_argument('--ablation', type=str, default=None, choices=['no_bridge','emb_only'])
-    p.add_argument('--bert_path', type=str, default=None)
-    args = p.parse_args()
-    run(args.name, args.data_dir, args.output_dir, dim=args.dim, max_k=args.max_k,
-        bs=args.batch_size, epochs=args.epochs, lr=args.lr, seed=args.seed,
-        lambda_bridge=args.lambda_bridge, beta_entropy=args.beta_entropy,
-        expansion_thresh=args.expansion_thresh, ablation=args.ablation,
-        scorer=args.scorer, n_rounds=args.n_rounds, bert_path=args.bert_path)
+    main()
